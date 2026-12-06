@@ -33,7 +33,8 @@
     var growthMult = 1 + (growth / 100) * model.growth_weight;
     var age = row.age_days === null || row.age_days === undefined ? model.unknown_age_days : row.age_days;
     var maturity = model.maturity_floor + (Math.min(Math.max(age, 0), model.maturity_days) / model.maturity_days) * model.maturity_range;
-    return Math.max(1, Math.round(row.tvl_usd * model.base_multiple * growthMult * maturity));
+    var rd = readinessOf(row);
+    return Math.max(1, Math.round(row.tvl_usd * model.base_multiple * growthMult * maturity * rd.total));
   }
 
   function el(tag, attrs) {
@@ -93,20 +94,60 @@
     if (s.length < 20) s = s + " Hold the position and check the protocol's own page.";
     return s;
   }
+  function readinessOf(p) {
+    var table = { lending: 1.25, cdp: 1.25, collateral: 1.25, dex: 1.2, yield: 1.2, 'leveraged farm': 1.2, curator: 1.15, allocator: 1.15, rwa: 1.1, stablecoin: 1.1, stable: 1.1, perpetual: 1.2, derivatives: 1.2, derivative: 1.2, bridge: 0.85, 'canonical bridge': 0.85, 'liquid staking': 0.9, staking: 0.9, restaking: 0.95, insurance: 0.9, cex: 0.7 };
+    var c = (p.category || '').toLowerCase();
+    var category = 1.0;
+    for (var key in table) { if (c.indexOf(key) >= 0) { category = table[key]; break; } }
+    var chain = 1 + Math.min((p.chains || []).length, 12) * 0.015;
+    var fresh = p.age_days !== null && p.age_days !== undefined && p.age_days < 120 ? 1.15 : 1;
+    return { category: category, chain: Math.round(chain * 1e4) / 1e4, fresh: fresh, total: Math.round(category * chain * fresh * 1e4) / 1e4 };
+  }
+  function whyFor(p, r) {
+    var parts = [];
+    if (r.category > 1) parts.push('the ' + (p.category || 'uncategorised') + ' category has a strong airdrop record (x' + r.category + ')');
+    else if (r.category < 1) parts.push('the ' + (p.category || 'uncategorised') + ' category has a weaker airdrop record (x' + r.category + ')');
+    if (r.chain > 1) parts.push((p.chains || []).length + ' chains widen the distribution surface (x' + r.chain + ')');
+    if (r.fresh > 1) parts.push('listed under 120 days, so early farming counts most (x' + r.fresh + ')');
+    return parts.length > 0 ? 'Readiness: ' + parts.join('; ') + '.' : 'Readiness: a neutral category, one chain and an established age give no readiness lift.';
+  }
+  // Mirrors main.ts's radar-2 farm plan: same inputs, same wordings, same second-chain step.
   function farmSteps(p) {
+    var chains = p.chains || [];
     var chain = chainOf(p);
+    var second = chains.length > 1 ? chains[1] : null;
     var capital = capitalFor(p);
     var hold = holdDaysFor(p.age_days);
-    return [
+    var hash = 0;
+    for (var i = 0; i < p.slug.length; i++) hash += p.slug.charCodeAt(i);
+    var app = 'the ' + p.name + ' app';
+    var wallets = [
       { text: 'Use a fresh wallet that holds only the funds you plan to farm, and keep its seed phrase offline.', cost: 'under $3 of gas for the first transaction', time: '5 minutes' },
-      { text: actionFor(p, capital, chain), cost: '$' + capital + ' of capital and about $' + (capital >= 150 ? 8 : 4) + ' of gas', time: '15 minutes to set up' },
-      { text: 'Make one qualifying action each week, such as a deposit, a borrow, a swap or a vote.', cost: 'about $2 of gas a week', time: '10 minutes a week' },
-      { text: 'Hold the position for at least ' + hold + ' days so the activity is counted in more than one snapshot.', cost: 'the $' + capital + ' stays in the position', time: hold + ' days' },
+      { text: 'Open a dedicated farming wallet separate from your main funds, and never reuse a seed phrase you keep anywhere online.', cost: 'under $3 of gas for the first transaction', time: '10 minutes' }
+    ];
+    function actionFor2(cap, ch) { return actionFor(p, cap, ch); }
+    var weekly = [
+      { text: 'Make one qualifying action each week inside ' + app + ', such as a deposit, a borrow, a swap or a vote.', cost: 'about $2 of gas a week', time: '10 minutes a week' },
+      { text: 'Return once a week and repeat your main action in ' + app + ', keeping the volume small but the weeks consecutive.', cost: 'about $2 of gas a week', time: '15 minutes a week' },
+      { text: 'Vary one thing each week in ' + app + ': swap the size, the direction or the pool, so the activity looks like real use.', cost: 'about $2 of gas a week', time: '10 minutes a week' }
+    ];
+    var monitor = [
+      { text: "Track " + p.name + "'s TVL and announcements weekly, since a token launch is usually signalled in the protocol's own channels first.", cost: 'no fee to watch', time: '10 minutes a week' },
+      { text: "Watch the protocol's points or rewards dashboard, if it runs one, and confirm your wallet is credited after every action.", cost: 'no fee to check', time: '5 minutes a week' }
+    ];
+    var claim = [
       { text: "Before you withdraw, open the protocol's own points or rewards page and claim only from the link it publishes.", cost: 'no fee to check, and never pay to claim', time: '10 minutes' },
-      { text: 'Write the wallet, the dates and every transaction in a farm log so you can repeat the position or unwind it.', cost: 'nothing but the log', time: '5 minutes' }
-    ].map(stepText);
+      { text: 'When a token appears, claim it only through ' + app + ' or the site the protocol itself links, never through a page that asks you to pay first.', cost: 'gas only, never a claim fee', time: '15 minutes' }
+    ];
+    var steps = [wallets[hash % wallets.length], { text: actionFor2(capital, chain), cost: '$' + capital + ' of capital and about $' + (capital >= 150 ? 8 : 4) + ' of gas', time: '15 minutes to set up' }];
+    if (second !== null) steps.push({ text: actionFor2(Math.max(25, Math.round(capital / 2)), second), cost: 'about $' + Math.max(25, Math.round(capital / 2)) + ' of capital on ' + second, time: '15 minutes' });
+    steps.push(weekly[hash % weekly.length]);
+    steps.push({ text: 'Hold the position for at least ' + hold + ' days so the activity is counted in more than one snapshot.', cost: 'the $' + capital + ' stays in the position', time: hold + ' days' });
+    steps.push(monitor[hash % monitor.length]);
+    steps.push(claim[hash % claim.length]);
+    steps.push({ text: 'Write the wallet, the dates and every transaction in a farm log so you can repeat the position or unwind it.', cost: 'nothing but the log', time: '5 minutes' });
+    return steps.map(stepText);
   }
-
   function readHash() {
     var hash = window.location.hash.replace(/^#/, '');
     if (!hash) return;
@@ -289,7 +330,7 @@
       el('div', { class: 'formula' },
         'implied = round( tvl_usd x ' + m.base_multiple + ' x (1 + clamp(change_7d, ' + m.growth_floor + ', ' + m.growth_cap + ') / 100 x ' + m.growth_weight + ') x (' + m.maturity_floor + ' + min(age_days, ' + m.maturity_days + ') / ' + m.maturity_days + ' x ' + m.maturity_range + ') )'
       ),
-      el('p', { class: 'sub', text: 'TVL and seven-day growth come from the snapshot. Age is the time since the protocol was first listed, the best record of how long it has run with no token; an unlisted age uses ' + m.unknown_age_days + ' days. The early radar is every pre-token protocol below the watchlist floor, by TVL, and the live-token protocols are set aside with their market caps shown.' })
+      el('p', { class: 'sub', text: 'TVL and seven-day growth come from the snapshot. Age is the time since the protocol was first listed, the best record of how long it has run with no token; an unlisted age uses ' + m.unknown_age_days + ' days. radar-2 then multiplies in a readiness factor: category history (lending and derivatives x1.25, bridges x0.85), chain spread (x1.015 per chain, capped at 12) and a fresh-user edge (x1.15 under 120 days), because airdrops reward the categories and chains that have run them and the users who came earliest. The early radar is every pre-token protocol below the watchlist floor, by TVL, and the live-token protocols are set aside with their market caps shown.' })
     );
   }
 
@@ -319,8 +360,10 @@
         el('div', null, el('span', { text: 'Age with no token' }), el('b', { class: 'num', text: fmtAge(row.age_days) })),
         el('div', null, el('span', { text: 'Growth multiplier' }), el('b', { class: 'num', text: String(row.growth_multiplier) })),
         el('div', null, el('span', { text: 'Maturity multiplier' }), el('b', { class: 'num', text: String(row.maturity_multiplier) })),
+        el('div', null, el('span', { text: 'Readiness multiplier' }), el('b', { class: 'num', text: String(row.readiness) })),
         el('div', null, el('span', { text: 'Implied value' }), el('b', { class: 'num', text: fmtUsd(row.implied_value_usd) }))
       ),
+      el('p', { class: 'sub', text: row.why || '' }),
       el('p', { class: 'sub', text: 'Model ' + DATA.model_version + ': the same function scores every protocol. The page recomputes this row as ' + fmtUsd(impliedOf(row, DATA.model)) + (impliedOf(row, DATA.model) === row.implied_value_usd ? ', the same number board.json carries.' : ', which differs from the board: the data would be stale.') + ' This is an estimate, not a price.' })
     ));
     dialog.appendChild(el('section', { class: 'detail-section' },

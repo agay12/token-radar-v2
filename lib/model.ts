@@ -64,7 +64,77 @@ export const MODEL: ModelConstants = {
 };
 
 /** The model's version label: the dashboard names it and the rules quote it. */
-export const MODEL_VERSION = 'radar-1';
+export const MODEL_VERSION = 'radar-2';
+
+/**
+ * radar-2's readiness multipliers, on top of radar-1's base: not every pre-token protocol is equally
+ * likely to ever run an airdrop. The page mirrors this arithmetic, so the number a reader sees and the
+ * number board.json carries are the same computation.
+ */
+export const READINESS = {
+  /** Which categories have the strongest airdrop track record, judged on public history only. */
+  category: {
+    lending: 1.25,
+    cdp: 1.25,
+    collateral: 1.25,
+    dex: 1.2,
+    yield: 1.2,
+    'leveraged farm': 1.2,
+    curator: 1.15,
+    allocator: 1.15,
+    rwa: 1.1,
+    stablecoin: 1.1,
+    stable: 1.1,
+    perpetual: 1.2,
+    derivatives: 1.2,
+    derivative: 1.2,
+    bridge: 0.85,
+    'canonical bridge': 0.85,
+    'liquid staking': 0.9,
+    staking: 0.9,
+    restaking: 0.95,
+    insurance: 0.9,
+    cex: 0.7,
+  } as Record<string, number>,
+  category_default: 1.0,
+  /** Each extra chain widens the token's future distribution surface, capped. */
+  chain_per: 0.015,
+  chain_cap: 12,
+  /** A protocol younger than this has farmed least and airdrops reward early users most. */
+  fresh_days: 120,
+  fresh_mult: 1.15,
+};
+
+export interface Readiness {
+  category_mult: number;
+  chain_mult: number;
+  fresh_mult: number;
+  total: number;
+}
+
+/** The readiness multiplier one protocol gets: category history x chain spread x fresh-user edge. */
+export function readinessOf(p: SnapshotProtocol, age: number | null): Readiness {
+  const c = (p.category ?? '').toLowerCase();
+  let category = READINESS.category_default;
+  for (const key of Object.keys(READINESS.category)) {
+    if (c.includes(key)) { category = READINESS.category[key]!; break; }
+  }
+  const chain = 1 + Math.min(p.chains.length, READINESS.chain_cap) * READINESS.chain_per;
+  const fresh = age !== null && age < READINESS.fresh_days ? READINESS.fresh_mult : 1;
+  const total = round4(category * chain * fresh);
+  return { category_mult: category, chain_mult: round4(chain), fresh_mult: fresh, total };
+}
+
+/** A row's one-line why: which readiness signals lifted or cut it. */
+export function whyFor(p: SnapshotProtocol, r: Readiness): string {
+  const parts: string[] = [];
+  if (r.category_mult > 1) parts.push(`the ${p.category ?? 'uncategorised'} category has a strong airdrop record (x${r.category_mult})`);
+  else if (r.category_mult < 1) parts.push(`the ${p.category ?? 'uncategorised'} category has a weaker airdrop record (x${r.category_mult})`);
+  if (r.chain_mult > 1) parts.push(`${p.chains.length} chains widen the distribution surface (x${r.chain_mult})`);
+  if (r.fresh_mult > 1) parts.push(`listed under ${READINESS.fresh_days} days, so early farming counts most (x${r.fresh_mult})`);
+  return parts.length > 0 ? `Readiness: ${parts.join('; ')}.` : 'Readiness: a neutral category, one chain and an established age give no readiness lift.';
+}
+
 
 /** How many pre-token protocols below the watchlist floor the early radar carries, by TVL. */
 export const EARLY_ROWS = 160;
@@ -100,8 +170,14 @@ export interface BoardRow {
     growth_pct: number;
     growth_multiplier: number;
     maturity_multiplier: number;
+    readiness: number;
+    category_mult: number;
+    chain_mult: number;
+    fresh_mult: number;
     age_days: number | null;
   };
+  readiness: Readiness;
+  why: string;
   farm_steps: string[];
 }
 
@@ -120,6 +196,11 @@ export interface RadarRow {
   implied_value_usd: number;
   growth_multiplier: number;
   maturity_multiplier: number;
+  readiness: number;
+  category_mult: number;
+  chain_mult: number;
+  fresh_mult: number;
+  why: string;
 }
 
 /** A live-token protocol: it already trades, so the board shows the market's own value, not a model's. */
@@ -231,7 +312,8 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
 
   const scored = [...chosen.values()].map((p) => {
     const { implied, growthPct, growthMult, maturityMult, age } = impliedValue(p, snapshot.as_of, model);
-    return { p, implied, growthPct, growthMult, maturityMult, age };
+    const readiness = readinessOf(p, age);
+    return { p, implied: Math.max(1, Math.round(implied * readiness.total)), growthPct, growthMult, maturityMult, age, readiness };
   });
   scored.sort((a, b) => b.implied - a.implied || (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0));
   return scored.map((s, i) => ({
@@ -254,8 +336,14 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
       growth_pct: s.growthPct,
       growth_multiplier: round4(s.growthMult),
       maturity_multiplier: round4(s.maturityMult),
+      readiness: s.readiness.total,
+      category_mult: s.readiness.category_mult,
+      chain_mult: s.readiness.chain_mult,
+      fresh_mult: s.readiness.fresh_mult,
       age_days: s.age,
     },
+    readiness: s.readiness,
+    why: whyFor(s.p, s.readiness),
     farm_steps: farmSteps(s.p, s.age).map(stepText),
   }));
 }
@@ -310,47 +398,48 @@ function actionFor(p: SnapshotProtocol, capital: number, chain: string): string 
 
 /**
  * A protocol's farm plan: six steps, each an action with a cost and a time. The plan is derived from
- * the protocol's own record (category, chains, TVL, age), never from a hand-written list of names.
+ * the protocol's own record (category, chains, TVL, age), never from a hand-written list of names. The
+ * slug's hash picks among equivalent wordings and, when the protocol spans more than one chain, a
+ * second-chain action joins the plan, so no two rows read identically.
  */
 export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
+  const chains = p.chains;
   const chain = chainOf(p);
+  const second = chains.length > 1 ? chains[1]! : null;
   const capital = capitalFor(p);
   const hold = holdDaysFor(age);
-  const action = actionFor(p, capital, chain);
-  return [
-    {
-      text: `Use a fresh wallet that holds only the funds you plan to farm, and keep its seed phrase offline.`,
-      cost: 'under $3 of gas for the first transaction',
-      time: '5 minutes',
-    },
-    {
-      text: action,
-      cost: `$${capital} of capital and about $${capital >= 150 ? 8 : 4} of gas`,
-      time: '15 minutes to set up',
-    },
-    {
-      text: `Make one qualifying action each week, such as a deposit, a borrow, a swap or a vote.`,
-      cost: 'about $2 of gas a week',
-      time: '10 minutes a week',
-    },
-    {
-      text: `Hold the position for at least ${hold} days so the activity is counted in more than one snapshot.`,
-      cost: `the $${capital} stays in the position`,
-      time: `${hold} days`,
-    },
-    {
-      text: `Before you withdraw, open the protocol's own points or rewards page and claim only from the link it publishes.`,
-      cost: 'no fee to check, and never pay to claim',
-      time: '10 minutes',
-    },
-    {
-      text: `Write the wallet, the dates and every transaction in a farm log so you can repeat the position or unwind it.`,
-      cost: 'nothing but the log',
-      time: '5 minutes',
-    },
+  const hash = [...p.slug].reduce((a, c) => a + c.charCodeAt(0), 0);
+  const app = `the ${p.name} app`;
+  const wallets = [
+    { text: 'Use a fresh wallet that holds only the funds you plan to farm, and keep its seed phrase offline.', cost: 'under $3 of gas for the first transaction', time: '5 minutes' },
+    { text: `Open a dedicated farming wallet separate from your main funds, and never reuse a seed phrase you keep anywhere online.`, cost: 'under $3 of gas for the first transaction', time: '10 minutes' },
   ];
+  const actions = [actionFor(p, capital, chain)];
+  if (second !== null) actions.push(actionFor(p, Math.max(25, Math.round(capital / 2)), second));
+  const weekly = [
+    { text: `Make one qualifying action each week inside ${app}, such as a deposit, a borrow, a swap or a vote.`, cost: 'about $2 of gas a week', time: '10 minutes a week' },
+    { text: `Return once a week and repeat your main action in ${app}, keeping the volume small but the weeks consecutive.`, cost: 'about $2 of gas a week', time: '15 minutes a week' },
+    { text: `Vary one thing each week in ${app}: swap the size, the direction or the pool, so the activity looks like real use.`, cost: 'about $2 of gas a week', time: '10 minutes a week' },
+  ];
+  const monitor = [
+    { text: `Track ${p.name}'s TVL and announcements weekly, since a token launch is usually signalled in the protocol's own channels first.`, cost: 'no fee to watch', time: '10 minutes a week' },
+    { text: `Watch the protocol's points or rewards dashboard, if it runs one, and confirm your wallet is credited after every action.`, cost: 'no fee to check', time: '5 minutes a week' },
+  ];
+  const claim = [
+    { text: `Before you withdraw, open the protocol's own points or rewards page and claim only from the link it publishes.`, cost: 'no fee to check, and never pay to claim', time: '10 minutes' },
+    { text: `When a token appears, claim it only through ${app} or the site the protocol itself links, never through a page that asks you to pay first.`, cost: 'gas only, never a claim fee', time: '15 minutes' },
+  ];
+  const steps: FarmStep[] = [wallets[hash % wallets.length]!, actions[0] === undefined ? { text: actionFor(p, capital, chain), cost: '', time: '' } : { text: actions[0]!, cost: `$${capital} of capital and about $${capital >= 150 ? 8 : 4} of gas`, time: '15 minutes to set up' }];
+  if (second !== null) {
+    steps.push({ text: actions[1]!, cost: `about $${Math.max(25, Math.round(capital / 2))} of capital on ${second}`, time: '15 minutes' });
+  }
+  steps.push(weekly[hash % weekly.length]!);
+  steps.push({ text: `Hold the position for at least ${hold} days so the activity is counted in more than one snapshot.`, cost: `the $${capital} stays in the position`, time: `${hold} days` });
+  steps.push(monitor[hash % monitor.length]!);
+  steps.push(claim[hash % claim.length]!);
+  steps.push({ text: 'Write the wallet, the dates and every transaction in a farm log so you can repeat the position or unwind it.', cost: 'nothing but the log', time: '5 minutes' });
+  return steps;
 }
-
 /** The live-token protocols, by market cap, for the dashboard's Live token view. */
 export function liveRows(snapshot: Snapshot): LiveRow[] {
   return snapshot.protocols
@@ -384,6 +473,11 @@ export function radarRow(row: BoardRow): RadarRow {
     implied_value_usd: row.implied_value_usd,
     growth_multiplier: row.model.growth_multiplier,
     maturity_multiplier: row.model.maturity_multiplier,
+    readiness: row.readiness.total,
+    category_mult: row.readiness.category_mult,
+    chain_mult: row.readiness.chain_mult,
+    fresh_mult: row.readiness.fresh_mult,
+    why: row.why,
   };
 }
 
